@@ -26,6 +26,8 @@ const handlers = {
   'pair-toggle': (msg, sender) => togglePair(sender.tab),
   'pair-wait-sound': (msg, sender) => waitSound(sender),
   'pair-fail': msg => endPair(msg.text),
+  'sound-ready': (msg, sender) => soundReady(sender),
+  'sound-blocked': (msg, sender) => soundBlocked(sender),
   'to-sound': async msg => {
     const p = await getPair();
     return p ? chrome.tabs.sendMessage(p.sound, msg.msg).catch(() => null) : null;
@@ -128,9 +130,10 @@ async function togglePair(tab) {
   const ep = epId(tab.url);
   if (!ep) return notify('Two-tab sync works on Crunchyroll episodes and YouTube videos');
   // Opened in front: Chrome won't start media in a tab that has never been shown.
-  // onUpdated switches back to the watch tab once it has loaded.
+  // soundReady switches back to the watch tab once the sound tab's media can play.
   const s = await chrome.tabs.create({ url: tab.url, windowId: tab.windowId, index: 0, pinned: true, active: true });
   await (pairQueue = pairQueue.then(() => chrome.storage.session.set({ pair: { watch: tab.id, sound: s.id, ep, soundEp: null, shown: false } })));
+  await chrome.tabs.update(s.id, { muted: true }); // priming is silent; soundReady unmutes (tab mute leaves autoplay permission alone)
   await chrome.tabs.update(tab.id, { muted: true });
   chrome.tabs.sendMessage(tab.id, { type: 'pair-start' }).catch(() => {});
 }
@@ -141,20 +144,40 @@ async function endPair(text) {
   await (pairQueue = pairQueue.then(() => chrome.storage.session.remove('pair')));
   waiters.splice(0).forEach(w => w(false));
   chrome.tabs.remove(p.sound).catch(() => {});
-  chrome.tabs.update(p.watch, { muted: false }).catch(() => {});
+  chrome.tabs.update(p.watch, { muted: false, ...(p.shown ? {} : { active: true }) }).catch(() => {}); // never handed back: don't leave the user on the sound tab
   chrome.tabs.sendMessage(p.watch, { type: 'pair-end' }).catch(() => {});
   if (text) notify(text);
 }
 
-// A Crunchyroll video appeared; tell it which role its tab plays.
+// A video appeared; tell it which role its tab plays.
 async function hello(sender) {
   const p = await getPair();
   if (!p) return null;
-  if (sender.tab.id === p.watch) return 'watch';
-  if (sender.tab.id !== p.sound) return null;
-  const q = await updatePair(x => (x.soundEp = epId(sender.tab.url)));
-  if (q && q.soundEp === q.ep) waiters.splice(0).forEach(w => w(true));
-  return 'sound';
+  return sender.tab.id === p.watch ? 'watch' : sender.tab.id === p.sound ? 'sound' : null;
+}
+
+// The sound tab's media has loaded and can play: only now is it safe to hide it.
+async function soundReady(sender) {
+  const p = await getPair();
+  if (!p || sender.tab?.id !== p.sound) return;
+  const ep = epId(sender.tab.url);
+  let first = false;
+  const q = await updatePair(x => {
+    x.soundEp = ep;
+    if (ep === x.ep && !x.shown) first = x.shown = true;
+  });
+  if (!q || ep !== q.ep) return;
+  chrome.tabs.update(q.sound, { muted: false }).catch(() => {});
+  if (first) chrome.tabs.update(q.watch, { active: true }).catch(() => {});
+  waiters.splice(0).forEach(w => w(true));
+}
+
+// Chrome refused autoplay: bring the sound tab forward so the user can click it.
+async function soundBlocked(sender) {
+  const p = await getPair();
+  if (!p || sender.tab?.id !== p.sound) return;
+  await updatePair(x => (x.shown = false));
+  chrome.tabs.update(p.sound, { active: true }).catch(() => {});
 }
 
 async function waitSound(sender) {
@@ -162,28 +185,22 @@ async function waitSound(sender) {
   if (!p || p.watch !== sender.tab?.id) return false;
   if (p.soundEp === p.ep) return true;
   return new Promise(resolve => {
-    const timer = setTimeout(() => endPair("Two-tab sync off: the sound tab didn't load (another stream in use?)"), SOUND_TIMEOUT);
+    const timer = setTimeout(() => endPair("Two-tab sync off: the sound tab didn't load (click its video once, or another stream is in use)"), SOUND_TIMEOUT);
     waiters.push(ok => { clearTimeout(timer); resolve(ok); });
   });
 }
 
 chrome.tabs.onUpdated.addListener(async (id, info) => {
-  if (!info.url && info.status !== 'complete') return;
+  if (!info.url) return;
   const p = await getPair();
-  if (!p) return;
-  if (id === p.sound && info.status === 'complete' && !p.shown) {
-    await updatePair(x => (x.shown = true));
-    chrome.tabs.update(p.watch, { active: true }).catch(() => {});
-  }
+  if (!p || id !== p.watch) return;
   // Next episode/video in the watch tab: load it in the sound tab too.
-  if (id === p.watch && info.url) {
-    const ep = epId(info.url);
-    if (!ep) return endPair('Two-tab sync off (left the video)');
-    if (ep === p.ep) return;
-    await updatePair(x => { x.ep = ep; x.soundEp = null; });
-    chrome.tabs.update(p.sound, { url: info.url }).catch(() => {});
-    chrome.tabs.sendMessage(p.watch, { type: 'pair-episode' }).catch(() => {});
-  }
+  const ep = epId(info.url);
+  if (!ep) return endPair('Two-tab sync off (left the video)');
+  if (ep === p.ep) return;
+  await updatePair(x => { x.ep = ep; x.soundEp = null; });
+  chrome.tabs.update(p.sound, { url: info.url, muted: true }).catch(() => {});
+  chrome.tabs.sendMessage(p.watch, { type: 'pair-episode' }).catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener(async id => {

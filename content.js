@@ -45,7 +45,7 @@ window.addEventListener('keydown', function onKey(e) {
   } else if (e.code === 'KeyS') {
     chrome.runtime.sendMessage({ type: 'resync' }).catch(() => {});
   } else if (e.code === 'KeyT') {
-    chrome.runtime.sendMessage({ type: 'pair-toggle' }).catch(() => {});
+    if (!e.repeat) chrome.runtime.sendMessage({ type: 'pair-toggle' }).catch(() => {}); // holding the key must not toggle on, then off
   } else if (e.code === 'KeyR') {
     chrome.storage.local.set({ readout: !readout });
   } else return;

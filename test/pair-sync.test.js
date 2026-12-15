@@ -30,35 +30,76 @@ class FakeVideo extends EventTarget {
   shift(dt) { this.base = this.currentTime + dt; this.t0 = Date.now(); } // drift without events
 }
 
-const soundV = new FakeVideo(10), watchV = new FakeVideo(10);
-const log = [];
-let tabListener, ended = null;
-const doc = { hidden: false };
-const ctx = vm.createContext({
-  players: new Set(), delayMs: 300, readout: true, needMeasure: false, orphaned: () => false, document: doc, console, Date,
-  setTimeout, clearTimeout, setInterval, clearInterval, AbortController, Promise,
-  chrome: { runtime: {
-    onMessage: { addListener: f => (tabListener = f) },
-    sendMessage: async msg => {
-      log.push(msg.msg?.type ?? msg.type);
-      if (msg.type === 'pair-wait-sound') return true;
-      if (msg.type === 'measure-now') { await sleep(700); return 280; }
-      if (msg.type === 'pair-fail') { ended = msg.text; return; }
-      if (msg.type === 'to-sound') return new Promise(r => { if (!tabListener(msg.msg, {}, r)) r(undefined); });
-      return null;
-    },
-  } },
-});
-vm.runInContext(fs.readFileSync(path.join(__dirname, '../pair.js'), 'utf8'), ctx);
-const osd = [];
-const mk = v => ({ video: v, osd: t => osd.push(t) });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const lag = () => soundV.currentTime - watchV.currentTime;
-const near = (what, want, tol = 0.03) => assert(Math.abs(lag() - want) < tol, `${what}: lag ${lag().toFixed(3)} s, want ${want}`);
+
+// One sound + watch pair in its own pair.js instance. Like sw.js, the fake
+// answers pair-wait-sound only once the sound tab has sent sound-ready.
+function world() {
+  const soundV = new FakeVideo(10), watchV = new FakeVideo(10);
+  const w = { soundV, watchV, log: [], osd: [], ended: null, dropState: 0 };
+  let tabListener;
+  const doc = { hidden: false };
+  const ctx = vm.createContext({
+    players: new Set(), delayMs: 300, readout: true, needMeasure: false, orphaned: () => false, document: doc, console, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval, AbortController, Promise,
+    chrome: { runtime: {
+      onMessage: { addListener: f => (tabListener = f) },
+      sendMessage: async msg => {
+        w.log.push(msg.msg?.type ?? msg.type);
+        if (msg.type === 'pair-wait-sound') {
+          while (!w.log.includes('sound-ready')) await sleep(20);
+          return true;
+        }
+        if (msg.type === 'measure-now') { await sleep(700); return 280; }
+        if (msg.type === 'pair-fail') { w.ended = msg.text; return; }
+        if (msg.type === 'to-sound') {
+          if (msg.msg.type === 's-state' && w.dropState > 0) { w.dropState--; return null; }
+          return new Promise(r => { if (!tabListener(msg.msg, {}, r)) r(undefined); });
+        }
+        return null;
+      },
+    } },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../pair.js'), 'utf8'), ctx);
+  const mk = v => ({ video: v, osd: t => w.osd.push(t) });
+  w.ctx = ctx; w.doc = doc; w.tabListener = (...a) => tabListener(...a);
+  w.start = () => { ctx.becomeSound(mk(soundV)); ctx.becomeWatch(mk(watchV)); };
+  return w;
+}
+const lagOf = w => w.soundV.currentTime - w.watchV.currentTime;
+const nearOf = (w, what, want, tol = 0.03) => assert(Math.abs(lagOf(w) - want) < tol, `${what}: lag ${lagOf(w).toFixed(3)} s, want ${want}`);
+const reject = name => Promise.reject(Object.assign(new Error(name), { name }));
+
+// Chrome refuses autoplay twice, an AbortError hits s-play once, one s-state reply is lost.
+async function hiccups() {
+  const w = world(), { soundV, watchV, log } = w;
+  let plays = 0;
+  const play = soundV.play.bind(soundV);
+  soundV.play = () => (++plays <= 2 ? reject('NotAllowedError') : play());
+  w.start();
+  await sleep(3500);
+  assert.strictEqual(log.filter(t => t === 'sound-blocked').length, 1, 'sound-blocked sent once');
+  assert(log.indexOf('sound-blocked') < log.indexOf('sound-ready'), 'blocked, then ready');
+  assert(!soundV.paused && !watchV.paused, 'both playing after the click');
+  nearOf(w, 'after blocked start', 0.3);
+
+  soundV.play = () => { soundV.play = play; return reject('AbortError'); };
+  watchV.currentTime = 70; // restart: s-play fails once
+  await sleep(3500);
+  nearOf(w, 'after AbortError', 0.3);
+
+  w.dropState = 1;
+  await sleep(2500);
+  assert.strictEqual(w.dropState, 0, 'the s-state reply was dropped');
+  nearOf(w, 'after lost s-state', 0.3);
+  assert.strictEqual(w.ended, null, `no failure (${w.ended})`);
+}
 
 (async () => {
-  ctx.becomeSound(mk(soundV));
-  ctx.becomeWatch(mk(watchV));
+  await hiccups();
+  const w = world(), { ctx, soundV, watchV, log, osd } = w;
+  const lag = () => lagOf(w), near = (...a) => nearOf(w, ...a), doc = w.doc, tabListener = w.tabListener;
+  w.start();
   await sleep(1500);
   assert(!soundV.paused && !watchV.paused, 'both playing');
   near('start', 0.3);
@@ -148,7 +189,7 @@ const near = (what, want, tol = 0.03) => assert(Math.abs(lag() - want) < tol, `$
   assert(log.filter(t => t === 's-prepare').length > hp, 'resynced once visible');
   near('after hidden', ctx.delayMs / 1000);
 
-  assert.strictEqual(ended, null, `no failure (${ended})`);
+  assert.strictEqual(w.ended, null, `no failure (${w.ended})`);
   console.log('ok', 'lag', lag().toFixed(3), 'last readout:', osd[osd.length - 1]);
   process.exit(0);
 })().catch(e => { console.error(e.message); process.exit(1); });
