@@ -29,8 +29,9 @@ pinned tab that plays the sound, mutes your tab, and keeps your tab `delay` ms b
 Pause/seek in your tab are copied over, and the next episode/video is followed automatically.
 The volume and mute controls in your tab control the sound tab's volume.
 `Alt+T` again (or closing either tab, or leaving the video page) ends it.
-Needs 2 free streams on Crunchyroll (Mega Fan or higher). The pinned tab flashes to the front
-once while it loads, because Chrome won't start video in a tab that has never been shown.
+Needs 2 free streams on Crunchyroll (Mega Fan or higher). The pinned tab stays in front
+until its video has loaded and can play, because Chrome won't start video in a tab that has
+never been shown. If Chrome refuses to start it, it stays in front: click its video once.
 On YouTube, frame-delay already works in one tab; two-tab is the alternative. Without Premium,
 each tab plays its own ads: the other tab waits until the ad is over, then they resync.
 Turn it off (`Alt+T`) before reloading the extension. If you forget: close the pinned tab and

@@ -51,12 +51,47 @@ function becomeSound(p) {
   if (sound?.v === p.video) return;
   const v = p.video;
   p.paired = true;
-  sound = { v, allow: false };
+  sound = { v, allow: false, primed: false };
   v.addEventListener('play', () => { if (sound?.v === v && !sound.allow) v.pause(); }); // no autoplay
   // Its own "up next" must not play: the watch tab decides what comes next.
   for (const ev of ['ended', 'emptied']) v.addEventListener(ev, () => { if (sound?.v === v) sound.allow = false; });
-  v.addEventListener('error', () => send({ type: 'pair-fail', text: "Two-tab sync off: the sound tab couldn't play (another stream in use?)" }));
+  // Source swaps raise transient errors; only a lasting one ends the pair.
+  v.addEventListener('error', async () => {
+    await sleep(3000);
+    if (sound?.v === v && v.error) send({ type: 'pair-fail', text: "Two-tab sync off: the sound tab couldn't play (another stream in use?)" });
+  });
   if (!v.paused) v.pause();
+  prime(p);
+}
+
+// Gets the sound tab's media really playable, then tells sw.js (which only then
+// shows the watch tab). A fresh tab may be refused autoplay until the user clicks it.
+async function prime(p) {
+  const v = p.video;
+  const live = () => sound?.v === v && !orphaned() && v.isConnected;
+  let blocked = false;
+  while (live()) {
+    sound.allow = true;
+    try {
+      await v.play();
+      if (!live()) return;
+      if (!adShowing(v)) { // an ad is left playing; the 'ad' flow in the watch tab handles it
+        sound.allow = false;
+        v.pause();
+        if (!await ready(v)) continue;
+        if (!live()) return;
+      }
+      sound.primed = true;
+      return send({ type: 'sound-ready' });
+    } catch (e) {
+      if (e?.name === 'NotAllowedError' && !blocked) {
+        blocked = true;
+        p.osd('Two-tab sync: click the video once to allow sound', 30000);
+        send({ type: 'sound-blocked' });
+      }
+      await sleep(500);
+    }
+  }
 }
 
 async function soundCmd(msg) {
@@ -124,6 +159,7 @@ function makeController(p) {
   async function startAt(x, status = 'syncing…') {
     if (adShowing(v)) return enterAd(false);
     const g = ++gen;
+    const retry = async why => { await sleep(1000); if (g === gen) restart(why, 'resyncing…'); }; // restart's cap ends a truly broken pair
     want = 'starting';
     p.osd(`Two-tab sync: ${status}`, 30000);
     v.playbackRate = 1;
@@ -132,12 +168,13 @@ function makeController(p) {
     const [sOk, wOk] = await Promise.all([toSound({ type: 's-prepare', t: x }), ready(v)]);
     if (g !== gen) return;
     if (sOk === 'ad') return enterAd(true);
-    if (sOk !== true) return fail('Two-tab sync off: the sound tab stopped loading');
+    if (sOk === false) return fail('Two-tab sync off: the sound tab stopped loading');
     if (!wOk) return fail('Two-tab sync off: this tab stopped loading');
+    if (sOk !== true) return retry('the sound tab keeps not answering'); // lost reply or error: try again
     sendVolume();
     const r = await toSound({ type: 's-play' });
     if (g !== gen) return;
-    if (r !== true) return fail('Two-tab sync off: Chrome blocked the sound tab from playing');
+    if (r !== true) return retry('Chrome keeps blocking the sound tab from playing');
     await sleep(delayMs);
     if (g !== gen) return;
     want = 'playing';
@@ -196,7 +233,7 @@ function makeController(p) {
     const s = await toSound({ type: 's-state' });
     busy = false;
     if (want !== 'playing' && want !== 'ad') return;
-    if (!s || s.error) return fail('Two-tab sync off: lost the sound tab');
+    if (!s || s.error) return restart('lost the sound tab', 'resyncing…');
     const ad = s.ad || adShowing(v);
     if (want === 'ad') {
       if (!ad) return startAt(v.currentTime);
@@ -279,6 +316,11 @@ function makeController(p) {
 
 // ---- Wiring
 async function onPlayer(p) {
+  // mainVideo() compares sizes, and a video still 0x0 can lose to a preview.
+  while (!p.video.offsetWidth) {
+    if (orphaned() || !p.video.isConnected) return;
+    await sleep(500);
+  }
   const role = await send({ type: 'hello' });
   if (p !== mainVideo()) return;
   if (role === 'sound') becomeSound(p);
@@ -296,7 +338,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     ctl?.stop();
   } else if (msg.type === 'pair-resync') {
     ctl?.calibrate();
-  } else if (msg.type?.startsWith('s-') && sound?.v.isConnected) {
+  } else if (msg.type?.startsWith('s-') && sound?.v.isConnected && sound.primed) { // unprimed: prime() still owns play/pause
     soundCmd(msg).then(reply, e => reply({ error: e.message }));
     return true;
   }
