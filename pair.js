@@ -170,9 +170,9 @@ function makeController(p) {
 
   const fail = text => { c.stop(); send({ type: 'pair-fail', text }); };
 
-  // Freeze both tabs, park both at x, start the sound, then start the picture
-  // delayMs later, when that sound comes out of the speaker. `status` shows on
-  // the video until both are playing in sync.
+  // Freeze both tabs, park the picture at x and the sound delayMs further on, then
+  // start them together: by the time that sound leaves the speaker the picture has
+  // reached it. `status` shows on the video until both are playing in sync.
   async function startAt(x, status = 'syncing…') {
     if (adShowing(v)) return enterAd(false);
     const g = ++gen;
@@ -182,7 +182,8 @@ function makeController(p) {
     setRate(speed);
     if (!v.paused) v.pause();
     if (Math.abs(v.currentTime - x) > 0.05) { ownSeek = x; v.currentTime = x; }
-    const [sOk, wOk] = await Promise.all([toSound({ type: 's-prepare', t: x, rate: speed }), ready(v)]);
+    const t = Math.min(x + (delayMs / 1000) * speed, (v.duration || Infinity) - 0.1); // at the very end, play() would start over
+    const [sOk, wOk] = await Promise.all([toSound({ type: 's-prepare', t, rate: speed }), ready(v)]);
     if (g !== gen) return;
     if (sOk === 'ad') return enterAd(true);
     if (sOk === 'reload') return c.start(); // the sound tab isn't on this video (yet): wait for it
@@ -193,8 +194,6 @@ function makeController(p) {
     const r = await toSound({ type: 's-play' });
     if (g !== gen) return;
     if (r !== true) return retry('Chrome keeps blocking the sound tab from playing');
-    await sleep(delayMs);
-    if (g !== gen) return;
     want = 'playing';
     v.play().catch(() => {});
     p.osd(`Two-tab sync: in sync (${delayMs} ms)`, 1500);

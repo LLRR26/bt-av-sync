@@ -29,7 +29,7 @@ chrome.storage.onChanged.addListener(c => {
     needMeasure = c.needMeasure.newValue;
     maybeMeasure();
   }
-  if (c.delayMs || c.enabled) players.forEach(p => p.osd(enabled ? `AV sync: ${delayMs} ms` : 'AV sync: off'));
+  if (c.delayMs || c.enabled) players.forEach(p => p.osd(enabled ? `${p.paired ? 'Two-tab' : 'AV'} sync: ${delayMs} ms` : 'AV sync: off'));
   if (c.notice?.newValue) players.forEach(p => p.osd(c.notice.newValue.text, 4000)); // status from sw.js
 });
 
