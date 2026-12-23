@@ -27,9 +27,9 @@
 
 <section>
   <h2>2. Tap test</h2>
-  <p>You'll hear 12 beeps, one per second. Tap <b>Space</b> (or click the box) <b>along with the
-  rhythm</b> so your taps land on the beeps, the way you'd clap along to music. Don't wait for each
-  beep and then react. Results are accurate to about ±30 ms.</p>
+  <p>You'll hear 10 high beeps with a low tick between them. Tap <b>Space</b> (or click the box)
+  <b>on the high beeps only</b>, along with the rhythm, the way you'd clap along to music. Don't wait for
+  each beep and then react. Results are accurate to about ±30 ms.</p>
   <button id="tapStart">Start tap test</button>
   <div id="pad">tap here or press Space</div>
   <div class="result" id="tapOut"></div>
@@ -38,8 +38,9 @@
 
 <section>
   <h2>3. Mic test</h2>
-  <p>Plays 3 chirps through your speaker and listens with the laptop mic. Set the volume to normal and
+  <p>Plays 3 chirps through your speaker and listens with the mic chosen here. Set the volume to normal and
   keep the room quiet for about 5 seconds.</p>
+  <p><label>Microphone <select id="mic"></select></label></p>
   <button id="micStart">Start mic test</button>
   <div class="result" id="micOut"></div>
   <button id="micUse" hidden>Use this delay</button>

@@ -12,11 +12,11 @@ async function report() {
 }
 
 let busy = false;
-async function measure() {
+async function measure(micId) {
   if (busy) return { error: 'already measuring' };
   busy = true;
   try {
-    return { ms: (await measureLatency()).ms };
+    return { ms: (await measureLatency(micId)).ms };
   } catch (e) {
     return { error: e.name === 'NotAllowedError' ? 'mic not allowed. Open Calibrate and allow it.' : e.message };
   } finally {
@@ -28,7 +28,7 @@ navigator.mediaDevices.addEventListener('devicechange', report);
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg.type === 'recheck') report();
   else if (msg.type === 'measure') {
-    measure().then(reply);
+    measure(msg.micId).then(reply);
     return true;
   }
 });

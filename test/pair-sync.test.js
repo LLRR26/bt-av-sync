@@ -23,7 +23,7 @@ class FakeVideo extends EventTarget {
   get readyState() { return this.rs; }
   set readyState(n) { const was = this.rs; this.rs = n; if (was < 3 && n >= 3) this.fire('canplay'); }
   get playbackRate() { return this.rate; }
-  set playbackRate(r) { this.base = this.currentTime; this.t0 = Date.now(); this.rate = r; }
+  set playbackRate(r) { this.base = this.currentTime; this.t0 = Date.now(); if (r !== this.rate) this.fire('ratechange'); this.rate = r; }
   closest(sel) { return sel === '.ad-showing' && this.ad ? this : null; }
   play() { if (this.paused) { this.t0 = Date.now(); this.paused = false; this.fire('play'); } return Promise.resolve(); }
   pause() { if (!this.paused) { this.base = this.currentTime; this.paused = true; this.fire('pause'); } }
@@ -36,7 +36,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // answers pair-wait-sound only once the sound tab has sent sound-ready.
 function world() {
   const soundV = new FakeVideo(10), watchV = new FakeVideo(10);
-  const w = { soundV, watchV, log: [], osd: [], ended: null, dropState: 0 };
+  const w = { soundV, watchV, log: [], osd: [], ended: null, dropState: 0, dropWait: 0, strayed: false, reloads: 0 };
   let tabListener;
   const doc = { hidden: false };
   const ctx = vm.createContext({
@@ -47,12 +47,15 @@ function world() {
       sendMessage: async msg => {
         w.log.push(msg.msg?.type ?? msg.type);
         if (msg.type === 'pair-wait-sound') {
+          if (w.dropWait > 0) { w.dropWait--; return null; } // sw.js was stopped while waiting
+          if (w.strayed) { w.strayed = false; w.reloads++; }
           while (!w.log.includes('sound-ready')) await sleep(20);
           return true;
         }
         if (msg.type === 'measure-now') { await sleep(700); return 280; }
         if (msg.type === 'pair-fail') { w.ended = msg.text; return; }
         if (msg.type === 'to-sound') {
+          if (msg.msg.type === 's-prepare' && (w.strayed || !w.log.includes('sound-ready'))) return 'reload';
           if (msg.msg.type === 's-state' && w.dropState > 0) { w.dropState--; return null; }
           return new Promise(r => { if (!tabListener(msg.msg, {}, r)) r(undefined); });
         }
@@ -95,8 +98,68 @@ async function hiccups() {
   assert.strictEqual(w.ended, null, `no failure (${w.ended})`);
 }
 
+// Speed picked in the watch tab, double Alt+S, a sound tab that wandered off, a re-inserted video.
+async function userActions() {
+  const w = world(), { soundV, watchV } = w;
+  w.start();
+  await sleep(1500);
+  watchV.playbackRate = 1.5;
+  await sleep(2500);
+  assert.strictEqual(soundV.rate, 1.5, 'speed copied to sound');
+  assert(Math.abs(watchV.rate - 1.5) < 0.05, `speed kept (${watchV.rate})`);
+  nearOf(w, 'at 1.5x', 0.45, 0.04); // 300 ms of real time
+  watchV.currentTime = 40;
+  await sleep(1500);
+  assert.strictEqual(soundV.rate, 1.5, 'speed kept after a seek');
+  nearOf(w, 'at 1.5x after a seek', 0.45, 0.04);
+  watchV.playbackRate = 1;
+  await sleep(2500);
+  nearOf(w, 'back at 1x', 0.3);
+
+  w.strayed = true;
+  watchV.currentTime = 90;
+  await sleep(1500);
+  assert.strictEqual(w.reloads, 1, 'sound tab brought back once');
+  nearOf(w, 'after straying', 0.3);
+
+  watchV.pause();
+  await sleep(100);
+  w.tabListener({ type: 'pair-resync' }, {}, () => {});
+  await sleep(100);
+  w.tabListener({ type: 'pair-resync' }, {}, () => {});
+  await sleep(1500);
+  assert(watchV.paused && soundV.paused, 'a double Alt+S while paused stays paused');
+  assert.strictEqual(w.log.filter(t => t === 'measure-now').length, 1, 'measured once');
+
+  const again = { video: watchV, paired: false, osd() {} }, soundAgain = { video: soundV, paired: false, osd() {} };
+  w.ctx.becomeWatch(again);
+  w.ctx.becomeSound(soundAgain);
+  assert(again.paired && soundAgain.paired, 're-inserted videos stay paired');
+  assert.strictEqual(w.ended, null, `no failure (${w.ended})`);
+}
+
+// Alt+S while the sound tab is still blocked: measuring must not use up the restarts,
+// and a wait that sw.js never answered is asked again.
+async function resyncWhileLoading() {
+  const w = world(), { soundV } = w;
+  const play = soundV.play.bind(soundV);
+  let blocked = true;
+  w.dropWait = 2;
+  soundV.play = () => (blocked ? reject('NotAllowedError') : play());
+  w.start();
+  await sleep(200);
+  w.tabListener({ type: 'pair-resync' }, {}, () => {});
+  await sleep(7000);
+  assert.strictEqual(w.ended, null, `still waiting (${w.ended})`);
+  assert.strictEqual(w.dropWait, 0, 'lost waits were asked again');
+  blocked = false;
+  await sleep(2500);
+  nearOf(w, 'after Alt+S while loading', 0.28);
+}
+
 (async () => {
-  await hiccups();
+  const others = Promise.all([hiccups(), userActions(), resyncWhileLoading()]);
+  others.catch(() => {}); // reported by the await below
   const w = world(), { ctx, soundV, watchV, log, osd } = w;
   const lag = () => lagOf(w), near = (...a) => nearOf(w, ...a), doc = w.doc, tabListener = w.tabListener;
   w.start();
@@ -190,6 +253,7 @@ async function hiccups() {
   near('after hidden', ctx.delayMs / 1000);
 
   assert.strictEqual(w.ended, null, `no failure (${w.ended})`);
+  await others;
   console.log('ok', 'lag', lag().toFixed(3), 'last readout:', osd[osd.length - 1]);
   process.exit(0);
 })().catch(e => { console.error(e.message); process.exit(1); });
