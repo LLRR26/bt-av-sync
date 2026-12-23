@@ -51,11 +51,54 @@ const median = a => {
   return s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 };
 
+// Which mic to record from: the user's choice if it's plugged in, else the default one,
+// unless that's a Bluetooth mic: opening it puts the headset in call mode, which changes the
+// lag being measured. Returns a deviceId, undefined for the default, null if only Bluetooth is left.
+function pickMic(devices, chosen) {
+  const mics = devices.filter(d => d.kind === 'audioinput');
+  if (chosen && mics.some(d => d.deviceId === chosen)) return chosen;
+  const bt = d => /bluetooth|hands-?free|airpods/i.test(d.label);
+  const def = mics.find(d => d.deviceId === 'default') ?? mics[0];
+  // The default is an alias; the real device in its group may be the one named as Bluetooth.
+  if (!def || !(bt(def) || mics.some(d => d.groupId === def.groupId && bt(d)))) return undefined;
+  const others = mics.filter(d => d.deviceId !== 'default' && d.deviceId !== 'communications' && d.groupId !== def.groupId && !bt(d));
+  const real = others.filter(d => !/virtual|cable|stereo mix|loopback/i.test(d.label));
+  return (real.find(d => /built-?in|internal|array|macbook/i.test(d.label)) ?? real[0])?.deviceId ?? null;
+}
+
+// Waits until the audio clock reaches `t`. The clock stops if the output device goes away.
+async function waitForClock(ctx, t) {
+  const deadline = performance.now() + (t - ctx.currentTime) * 1000 + 3000;
+  while (ctx.currentTime < t) {
+    if (performance.now() > deadline) throw new Error('The audio stopped during the test. Check the speaker and try again.');
+    await new Promise(r => setTimeout(r, 50));
+  }
+}
+
+// Tap test: how late a tap is (ms) for the beep it belongs to, or null if none fits.
+// Beeps are 2 s apart, so lags up to the 1.5 s maximum can't be taken for the next beep.
+const TAP_EARLY = 300;
+function matchTap(tap, heard, period = 2000) {
+  for (let k = 0; k < heard.length; k++) {
+    const late = tap - heard[k];
+    if (late >= -TAP_EARLY && late < period - TAP_EARLY) return { k, late };
+  }
+  return null;
+}
+
 // Returns { ms, results } where ms is the raw lag Chrome doesn't know about
 // (before the user's mic offset). Throws with a readable message on failure.
-async function measureLatency(count = 3) {
+async function measureLatency(chosenMic, count = 3) {
+  const list = () => navigator.mediaDevices.enumerateDevices();
+  let devices = await list();
+  if (!devices.some(d => d.kind === 'audioinput' && d.label)) { // names are hidden until access is granted
+    (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop());
+    devices = await list();
+  }
+  const mic = pickMic(devices, chosenMic);
+  if (mic === null) throw new Error("Only the headset's own mic is available, which can't measure it. Use the tap test in Calibrate.");
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    audio: { ...(mic && { deviceId: { exact: mic } }), echoCancellation: false, noiseSuppression: false, autoGainControl: false },
   });
   const ctx = new AudioContext();
   try {
@@ -82,7 +125,7 @@ async function measureLatency(count = 3) {
       starts.push(c0 + k * CHIRP_SPACING);
     }
     const end = starts[count - 1] + SEARCH + chirp.length / rate + 0.1;
-    while (ctx.currentTime < end) await new Promise(r => setTimeout(r, 50));
+    await waitForClock(ctx, end);
 
     if (!blocks.length) throw new Error('No sound from the microphone.');
     const t0 = blocks[0].t;
@@ -107,4 +150,4 @@ async function measureLatency(count = 3) {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = { makeChirp, findChirp, median };
+if (typeof module !== 'undefined') module.exports = { makeChirp, findChirp, median, pickMic, waitForClock, matchTap };

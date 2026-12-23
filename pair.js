@@ -44,13 +44,13 @@ function ready(v, ms = 15000) {
   });
 }
 
-// ---- Sound tab: the timing master. Plays only when told; its rate is never touched.
+// ---- Sound tab: the timing master. Plays only when told, at the speed chosen in the watch tab.
 let sound = null;
 
 function becomeSound(p) {
+  p.paired = true; // also when content.js made a new player for the same, re-inserted video
   if (sound?.v === p.video) return;
   const v = p.video;
-  p.paired = true;
   sound = { v, allow: false, primed: false };
   v.addEventListener('play', () => { if (sound?.v === v && !sound.allow) v.pause(); }); // no autoplay
   // Its own "up next" must not play: the watch tab decides what comes next.
@@ -111,8 +111,12 @@ async function soundCmd(msg) {
       }
       sound.allow = false;
       v.pause();
+      if (msg.rate) v.playbackRate = msg.rate;
       if (Math.abs(v.currentTime - msg.t) > 0.02) v.currentTime = msg.t;
       return ready(v);
+    case 's-rate':
+      v.playbackRate = msg.rate;
+      return true;
     case 's-volume':
       v.volume = msg.volume;
       v.muted = msg.muted;
@@ -128,7 +132,7 @@ async function soundCmd(msg) {
 let ctl = null;
 
 function becomeWatch(p) {
-  if (ctl?.video === p.video) return;
+  if (ctl?.video === p.video) return ctl.adopt(p);
   ctl?.stop();
   ctl = makeController(p);
   ctl.start();
@@ -144,8 +148,21 @@ function makeController(p) {
   //   playing / paused / ended - following the user
   //   ad       - a YouTube ad is playing in one tab; the other waits
   // Media events that disagree with `want` came from the user or the player, never from us.
-  let want = 'waiting', gen = 0, ownSeek = null, loop = 0, busy = false, restarts = [];
+  let want = 'waiting', gen = 0, ownSeek = null, loop = 0, busy = false, measuring = false, restarts = [];
   p.paired = true;
+
+  // `speed` is what the user picked; the actual rate is nudged around it. A rate
+  // we didn't set (`ownRate`) is the user picking a new speed: the sound tab gets it too.
+  let speed = v.playbackRate, ownRate = speed;
+  const setRate = r => { v.playbackRate = ownRate = r; };
+  const userSpeed = () => {
+    if (want === 'ad' || adShowing(v) || v.playbackRate === ownRate) return false;
+    speed = ownRate = v.playbackRate;
+    toSound({ type: 's-rate', rate: speed });
+    return true;
+  };
+  on('ratechange', userSpeed);
+  on('emptied', () => (ownRate = v.playbackRate)); // loading a new source resets the rate; not the user
 
   // This tab is tab-muted, so its player volume/mute acts as the remote for the sound tab.
   const sendVolume = () => toSound({ type: 's-volume', volume: v.volume, muted: v.muted });
@@ -162,12 +179,13 @@ function makeController(p) {
     const retry = async why => { await sleep(1000); if (g === gen) restart(why, 'resyncing…'); }; // restart's cap ends a truly broken pair
     want = 'starting';
     p.osd(`Two-tab sync: ${status}`, 30000);
-    v.playbackRate = 1;
+    setRate(speed);
     if (!v.paused) v.pause();
     if (Math.abs(v.currentTime - x) > 0.05) { ownSeek = x; v.currentTime = x; }
-    const [sOk, wOk] = await Promise.all([toSound({ type: 's-prepare', t: x }), ready(v)]);
+    const [sOk, wOk] = await Promise.all([toSound({ type: 's-prepare', t: x, rate: speed }), ready(v)]);
     if (g !== gen) return;
     if (sOk === 'ad') return enterAd(true);
+    if (sOk === 'reload') return c.start(); // the sound tab isn't on this video (yet): wait for it
     if (sOk === false) return fail('Two-tab sync off: the sound tab stopped loading');
     if (!wOk) return fail('Two-tab sync off: this tab stopped loading');
     if (sOk !== true) return retry('the sound tab keeps not answering'); // lost reply or error: try again
@@ -185,11 +203,16 @@ function makeController(p) {
   // Pause both, measure with the mic, then start again from here
   // (or stay paused, if the user had paused).
   async function calibrate() {
+    if (measuring) return; // a second Alt+S would forget whether the user had paused
+    measuring = true;
+    try { await measureNow(); } finally { measuring = false; }
+  }
+  async function measureNow() {
     const stayPaused = want === 'paused' || want === 'ended';
     const g = ++gen;
     want = 'waiting';
     needMeasure = false; // sw.js clears the stored flag too; this stops tick() repeating it meanwhile
-    v.playbackRate = 1;
+    setRate(speed);
     if (!v.paused) v.pause();
     await toSound({ type: 's-pause' });
     p.osd('Two-tab sync: measuring the delay… (about 5 s)', 30000);
@@ -199,7 +222,7 @@ function makeController(p) {
     else delayMs = ms;
     if (g !== gen) return;
     if (stayPaused) want = 'paused'; // pressing play restarts both (the 'play' handler)
-    else startAt(v.currentTime);
+    else c.start(); // not startAt: the sound tab may still be loading
   }
 
   // One tab is playing an ad: let it play out, hold the other one.
@@ -207,7 +230,7 @@ function makeController(p) {
     if (want === 'ad') return;
     ++gen;
     want = 'ad';
-    v.playbackRate = 1;
+    setRate(1);
     p.osd('Two-tab sync: waiting for the ad to finish…', 120000);
     if (inSoundTab) v.pause();
     else {
@@ -228,7 +251,7 @@ function makeController(p) {
   async function tick() {
     if (orphaned()) return c.stop();
     if ((want !== 'playing' && want !== 'ad') || busy) return;
-    if (want === 'playing' && needMeasure) return calibrate(); // speaker changed
+    if (want === 'playing' && needMeasure && !measuring) return calibrate(); // speaker changed
     busy = true;
     const s = await toSound({ type: 's-state' });
     busy = false;
@@ -246,10 +269,12 @@ function makeController(p) {
     if (s.ended) return; // sound finishes delayMs before the picture
     if (s.paused) return restart('the site keeps pausing the sound tab', 'resyncing…');
     if (s.stalled) return restart('the sound tab keeps buffering', 'sound loading…');
-    const err = s.t + ((clock() - s.at) / 1000) * s.rate - delayMs / 1000 - v.currentTime; // > 0: picture behind
-    if (document.hidden) { v.playbackRate = s.rate; return; } // background timers are throttled; steering on them overshoots
+    if (userSpeed()) return; // picked while we waited for the reply
+    if (s.rate !== speed) toSound({ type: 's-rate', rate: speed }); // the site reset it
+    const err = s.t + ((clock() - s.at - delayMs) / 1000) * s.rate - v.currentTime; // > 0: picture behind
+    if (document.hidden) { setRate(s.rate); return; } // background timers are throttled; steering on them overshoots
     if (Math.abs(err) > 1) return restart(`the picture keeps drifting from the sound (${err.toFixed(1)} s off)`, 'resyncing…');
-    v.playbackRate = s.rate * (Math.abs(err) < 0.02 ? 1 : 1 + Math.max(-0.1, Math.min(0.1, err)));
+    setRate(s.rate * (Math.abs(err) < 0.02 ? 1 : 1 + Math.max(-0.1, Math.min(0.1, err))));
     if (readout) p.osd(`err ${err >= 0 ? '+' : ''}${Math.round(err * 1000)} ms · rate ${v.playbackRate.toFixed(3)} · restarts ${restarts.length}`, 1000);
   }
 
@@ -288,16 +313,25 @@ function makeController(p) {
       if (!loop) loop = setInterval(tick, 250);
       const g = ++gen;
       want = 'waiting';
-      v.playbackRate = 1;
+      setRate(speed);
       if (!v.paused) v.pause();
       p.osd('Two-tab sync: loading the sound tab…', 30000);
-      const ok = await send({ type: 'pair-wait-sound' });
-      if (g !== gen) return;
+      let ok = null;
+      while (ok === null) {
+        ok = (await send({ type: 'pair-wait-sound' })) ?? null;
+        if (g !== gen) return;
+        if (ok === null) { // Chrome stopped sw.js during a long wait (blocked autoplay): ask again
+          await sleep(1000);
+          if (g !== gen) return;
+          if (orphaned()) return c.stop();
+        }
+      }
       if (!ok) return fail("Two-tab sync off: the sound tab didn't load");
-      if (needMeasure) calibrate();
+      if (needMeasure && !measuring) calibrate();
       else startAt(v.currentTime);
     },
     calibrate,
+    adopt(q) { p = q; p.paired = true; }, // same video, new player: the site re-inserted it
     stop() {
       if (ctl !== c) return;
       const resume = want === 'waiting' || want === 'starting' || want === 'playing';
@@ -305,7 +339,7 @@ function makeController(p) {
       want = null;
       clearInterval(loop);
       ac.abort();
-      v.playbackRate = 1;
+      v.playbackRate = speed;
       p.paired = false;
       ctl = null;
       if (resume && v.paused) v.play().catch(() => {});
